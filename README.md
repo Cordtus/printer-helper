@@ -163,8 +163,14 @@ set -Ux PRINTER_COMMUNITY public
 
 ## Fish one-off override
 
+`printer` is a Fish function, so `env` cannot find it. Use a scoped variable instead:
+
 ```fish
-env PRINTER_IP=192.168.0.119 PRINTER_COMMUNITY=public printer status
+begin
+  set -lx PRINTER_IP 192.168.0.119
+  set -lx PRINTER_COMMUNITY public
+  printer status
+end
 ```
 
 ---

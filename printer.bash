@@ -2,6 +2,10 @@
 # Brother HL-3170CDW printer helper commands.
 # Source this file to add the `printer` function, or run it directly.
 
+# resolve the helper directory once at source time, so the shipped
+# testpage.pdf is found even if the shell changes directory later
+PRINTER_HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+
 printer() {
   local PRINTER_IP="${PRINTER_IP:-192.168.0.119}"
   local COMMUNITY="${PRINTER_COMMUNITY:-public}"
@@ -15,7 +19,6 @@ printer() {
   local OID_STATUS="1.3.6.1.2.1.25.3.5.1.1.1"
   local OID_PAGECOUNT="1.3.6.1.2.1.43.10.2.1.4.1.1"
   local OID_LCD="1.3.6.1.2.1.43.16.5.1.2.1.1"
-  local OID_SUPPLY_NAME="1.3.6.1.2.1.43.11.1.1.6.1"
   local OID_SUPPLY_MAX="1.3.6.1.2.1.43.11.1.1.8.1"
   local OID_SUPPLY_CUR="1.3.6.1.2.1.43.11.1.1.9.1"
   local OID_BR_ALERTS="1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.51.2.1.2"
@@ -192,9 +195,8 @@ printer() {
 
   # locate the shipped 6-page diagnostic PDF
   __printer_testpage_pdf() {
-    local script_dir pdf
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
-    pdf="$script_dir/testpage.pdf"
+    local pdf
+    pdf="${PRINTER_HELPER_DIR:-.}/testpage.pdf"
     if [[ ! -f "$pdf" ]]; then
       pdf="$HOME/.config/printer-helper/testpage.pdf"
     fi
@@ -228,7 +230,7 @@ printer() {
       printf "  %-14s %s\n" "Firmware:" "$fw_ver"
       printf "  %-14s %s\n" "IP Address:" "$PRINTER_IP"
       printf "  %-14s %s\n" "Status:" "$(__printer_status_text "$raw_status")"
-      printf "  %-14s %s\n" "Uptime:" "$(printf '%s' "$uptime" | sed -E 's/^\(([0-9]+)\)[[:space:]]*/\1/')"
+      printf "  %-14s %s\n" "Uptime:" "$(printf '%s' "$uptime" | sed -E 's/^\(([0-9]+)\)[[:space:]]*//')"
       printf "  %-14s %s\n" "Total Pages:" "$pages"
       ;;
 
@@ -264,7 +266,7 @@ printer() {
       # indices: 6=Belt, 7=Black Drum, 8=Cyan Drum, 9=Magenta Drum, 10=Yellow Drum
       local supply_indices=(6 7 8 9 10)
       local supply_labels=("Belt Unit" "Black Drum" "Cyan Drum" "Magenta Drum" "Yellow Drum")
-      local i supply_idx label max_val cur_val pct bar used
+      local i supply_idx label max_val cur_val pct bar
       for i in 1 2 3 4 5; do
         supply_idx="${supply_indices[$((i - 1))]}"
         label="${supply_labels[$((i - 1))]}"
@@ -273,7 +275,6 @@ printer() {
 
         if [[ "$max_val" =~ ^[0-9]+$ ]] && [[ "$cur_val" =~ ^[0-9]+$ ]] && ((max_val > 0)); then
           pct=$((100 * cur_val / max_val))
-          used=$((max_val - cur_val))
           bar="$(__printer_bar "$pct")"
           printf "  %-14s [%s] %3d%%\n" "$label:" "$bar" "$pct"
           printf "  %14s %s / %s pages remaining\n" "" "$cur_val" "$max_val"
@@ -365,8 +366,13 @@ printer() {
       ;;
 
     check|verify)
-      local rc=0 f p state mark
-      while IFS= read -r f; do
+      local rc=0 f p state mark lines=()
+      mapfile -t lines < <(__printer_findings)
+      if ((${#lines[@]} == 0)); then
+        echo "Could not read printer status (SNMP)"
+        return 1
+      fi
+      for f in "${lines[@]}"; do
         p="${f%%|*}"
         state="${f#*|}"
         mark="[INFO]"
@@ -376,7 +382,7 @@ printer() {
           FAIL) mark="[FAIL]"; rc=2 ;;
         esac
         printf "  %s %s\n" "$mark" "$state"
-      done < <(__printer_findings)
+      done
       return "$rc"
       ;;
 
@@ -389,8 +395,13 @@ printer() {
       fi
 
       echo "Pre-print checks:"
-      local f p state mark
-      while IFS= read -r f; do
+      local f p state mark lines=()
+      mapfile -t lines < <(__printer_findings)
+      if ((${#lines[@]} == 0)); then
+        echo "Could not read printer status (SNMP)"
+        return 1
+      fi
+      for f in "${lines[@]}"; do
         p="${f%%|*}"
         state="${f#*|}"
         mark="[ OK ]"
@@ -399,15 +410,15 @@ printer() {
           FAIL) mark="[FAIL]" ;;
         esac
         printf "  %s %s\n" "$mark" "$state"
-      done < <(__printer_findings)
+      done
 
       # the printer speaks PostScript on port 9100, not PDF: convert first
       __printer_need_cmd nc || return 1
       tmp="$(mktemp /tmp/printer-testpage.XXXXXX.ps)"
       if command -v pdftops >/dev/null 2>&1; then
-        pdftops -level2 -paper letter "$pdf" "$tmp" || { rm -f "$tmp"; return 1; }
+        pdftops -level2 -paper letter "$pdf" "$tmp" || { rm -f "$tmp"; echo "PDF to PostScript conversion failed"; return 1; }
       elif command -v gs >/dev/null 2>&1; then
-        gs -q -dNOPAUSE -dBATCH -sDEVICE=ps2write -sOutputFile="$tmp" "$pdf" || { rm -f "$tmp"; return 1; }
+        gs -q -dNOPAUSE -dBATCH -sDEVICE=ps2write -sOutputFile="$tmp" "$pdf" || { rm -f "$tmp"; echo "PDF to PostScript conversion failed"; return 1; }
       else
         echo "Need pdftops (poppler-utils) or gs (ghostscript) to print the PDF test page"
         rm -f "$tmp"
@@ -464,6 +475,7 @@ printer() {
 
     purge)
       local cols=("K" "C" "M" "Y") single=0
+      __printer_need_cmd nc || return 1
       local arg2="${2^^}"
       case "$arg2" in
         K|C|M|Y) cols=("$arg2"); single=1 ;;
@@ -498,6 +510,7 @@ printer() {
 
     blank)
       local n=1
+      __printer_need_cmd nc || return 1
       if [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
         n="$2"
       fi

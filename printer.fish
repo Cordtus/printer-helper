@@ -13,7 +13,6 @@ function printer -d "Brother HL-3170CDW printer status and info"
 	set -l OID_STATUS 1.3.6.1.2.1.25.3.5.1.1.1
 	set -l OID_PAGECOUNT 1.3.6.1.2.1.43.10.2.1.4.1.1
 	set -l OID_LCD 1.3.6.1.2.1.43.16.5.1.2.1.1
-	set -l OID_SUPPLY_NAME 1.3.6.1.2.1.43.11.1.1.6.1
 	set -l OID_SUPPLY_MAX 1.3.6.1.2.1.43.11.1.1.8.1
 	set -l OID_SUPPLY_CUR 1.3.6.1.2.1.43.11.1.1.9.1
 	set -l OID_BR_ALERTS 1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.51.2.1.2
@@ -229,8 +228,7 @@ function printer -d "Brother HL-3170CDW printer status and info"
 
 				if test "$max_val" -gt 0 2>/dev/null; and test "$cur_val" -ge 0 2>/dev/null
 					set -l pct (math -s0 "100 * $cur_val / $max_val")
-					set -l used (math "$max_val - $cur_val")
-
+	
 					# bar graph (20 chars wide)
 					set -l filled (math -s0 "$pct / 5")
 					set -l empty (math "20 - $filled")
@@ -319,8 +317,17 @@ function printer -d "Brother HL-3170CDW printer status and info"
 			echo "  Toner counters are separate; see: printer reset-toner"
 
 		case check verify
+			if not type -q snmpget
+				echo "Missing dependency: snmpget"
+				return 1
+			end
+			set -l fs (__printer_findings)
+			if test (count $fs) -eq 0
+				echo "Could not read printer status (SNMP)"
+				return 1
+			end
 			set -l rc 0
-			for f in (__printer_findings)
+			for f in $fs
 				set -l p (string split -m1 '|' -- $f)
 				set -l mark "[INFO]"
 				switch $p[1]
@@ -343,8 +350,18 @@ function printer -d "Brother HL-3170CDW printer status and info"
 			return 1
 		end
 
+		if not type -q snmpget
+			echo "Missing dependency: snmpget"
+			return 1
+		end
+
 		echo "Pre-print checks:"
-		for f in (__printer_findings)
+		set -l findings (__printer_findings)
+		if test (count $findings) -eq 0
+			echo "Could not read printer status (SNMP)"
+			return 1
+		end
+		for f in $findings
 			set -l p (string split -m1 '|' -- $f)
 			set -l mark "[ OK ]"
 			switch $p[1]
@@ -357,9 +374,17 @@ function printer -d "Brother HL-3170CDW printer status and info"
 		# the printer speaks PostScript on port 9100, not PDF: convert first
 		set -l tmp (mktemp /tmp/printer-testpage.XXXXXX.ps)
 		if type -q pdftops
-			pdftops -level2 -paper letter "$pdf" "$tmp"
+			if not pdftops -level2 -paper letter "$pdf" "$tmp"
+				command rm -f "$tmp"
+				echo "PDF to PostScript conversion failed"
+				return 1
+			end
 		else if type -q gs
-			gs -q -dNOPAUSE -dBATCH -sDEVICE=ps2write -sOutputFile="$tmp" "$pdf"
+			if not gs -q -dNOPAUSE -dBATCH -sDEVICE=ps2write -sOutputFile="$tmp" "$pdf"
+				command rm -f "$tmp"
+				echo "PDF to PostScript conversion failed"
+				return 1
+			end
 		else
 			echo "Need pdftops (poppler-utils) or gs (ghostscript) to print the PDF test page"
 			command rm -f "$tmp"
@@ -410,9 +435,18 @@ function printer -d "Brother HL-3170CDW printer status and info"
 		case purge
 			set -l cols K C M Y
 			set -l single 0
-			if contains -- (string upper -- "$argv[2]") K C M Y
-				set cols (string upper -- "$argv[2]")
-				set single 1
+			if set -q argv[2]
+				if contains -- (string upper -- "$argv[2]") K C M Y
+					set cols (string upper -- "$argv[2]")
+					set single 1
+				else
+					echo "Usage: printer purge [K|C|M|Y]"
+					return 1
+				end
+			end
+			if not type -q nc
+				echo "Missing dependency: nc"
+				return 1
 			end
 			echo "Sending solid-fill page for $cols to $PRINTER_IP:9100..."
 			begin
@@ -439,6 +473,10 @@ function printer -d "Brother HL-3170CDW printer status and info"
 			end | nc -w 5 $PRINTER_IP 9100
 
 		case blank
+			if not type -q nc
+				echo "Missing dependency: nc"
+				return 1
+			end
 			set -l n 1
 			if test -n "$argv[2]"; and string match -qr '^[1-9][0-9]*$' -- "$argv[2]"
 				set n $argv[2]
